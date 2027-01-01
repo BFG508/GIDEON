@@ -10,3 +10,6 @@ figures/**/*
 .DS_Store
 Thumbs.db
 *.swp
+
+# VHDL simulation library
+hdl/build/

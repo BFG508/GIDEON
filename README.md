@@ -28,6 +28,7 @@ The star catalogs are included as ready-to-use caches. Run `git lfs pull` only i
 | Sensors | IMU, GNSS, magnetometer, star trackers, coarse and fine Sun sensors and horizon sensor |
 | Fault handling | Consistency monitoring, isolation, recovery, robust voting and fault injection (FDIR) |
 | Control | Six AOCS modes, reaction wheels, magnetorquers, and a power model that sheds loads |
+| Star tracker in VHDL | From the pixels of the image to identified stars, tested in simulation against the MATLAB model |
 | Validation | Unit and physics tests, NEES and NIS consistency, Monte Carlo resilience campaigns |
 
 ## Results
@@ -59,6 +60,7 @@ The star catalogs are included as ready-to-use caches. Run `git lfs pull` only i
 | `mainEKFAttitude` | MEKF with IMU, magnetometer and two star trackers |
 | `mainEKFNavigation` | PV-EKF with GNSS and accelerometer, fed by the MEKF |
 | `mainQUEST`, `mainTRIAD` | Static attitude determination |
+| `mainSTRHDL` | Attitude from the stars that the VHDL star tracker measures and identifies |
 | `mainIMU`, `mainGNSS`, `mainMAG`, `mainCSS`, `mainFSS`, `mainHSNS` | One sensor family each. The IMU one identifies its noise with the Allan deviation |
 | `mainSensorArchitectureDemo` | The whole closed loop: sensors, FDIR, modes, actuators and power |
 | `mainMonteCarloConsistency` | ANEES and ANIS campaign |
@@ -140,6 +142,55 @@ ECI means GCRF/J2000 everywhere. The physical constants live in one file, `funct
 
 `NORMAL`, `DEGRADED`, `SAFE`, `SUN_ACQUISITION`, `NADIR_ACQUISITION` and `ENGINEERING`. Normal mode points to the local vertical with a PD controller, and safe mode can detumble with B-dot magnetic control. Four reaction wheels in a pyramid and three magnetorquers apply the torque.
 
+## Star tracker in VHDL
+
+The MATLAB model of the star tracker starts at the centroid: it projects the catalog on the detector and adds noise. The VHDL in `hdl/` does the work of the real instrument before that point.
+
+```mermaid
+flowchart LR
+    P[Pixels] --> W[5x5 window] --> D[Detection] --> Q[Queue] --> C[Centroid] --> U[Unit vector] --> I[Identification]
+    G[(Guide stars<br>and pairs)] --> I
+    I --> A[QUEST<br>in MATLAB]
+```
+
+| Stage | Method |
+|:---|:---|
+| Detection | Local maximum above a threshold, with a minimum number of lit pixels that rejects hot pixels |
+| Centroid | Center of gravity in 5×5 pixels without the background, in steps of 1/1024 px |
+| Unit vector | Pinhole model, 24 bits per component |
+| Identification | The 16 brightest stars vote for catalog pairs with the same angle, and then check each other. It needs no previous attitude |
+
+The code is portable VHDL-2008 that takes one pixel per clock. `starTrackerIdTop.vhd` is the complete design. To test it you need [GHDL](https://github.com/ghdl/ghdl), but not MATLAB:
+
+```bash
+cd hdl
+make -j4 test     # every test, with three images of 2048x2048
+make synth        # check that it can be synthesized
+```
+
+The tests draw a real Hipparcos field and compare each star with the centroid error that the MATLAB model assumes:
+
+| Star magnitude | Measured error per axis [px] | Error assumed by GIDEON [px] |
+|:---|---:|---:|
+| 3 to 4 | 0.010 to 0.021 | 0.038 |
+| 4 to 5 | 0.034 to 0.035 | 0.064 |
+| 5 to 6 | 0.071 to 0.079 | 0.099 |
+| 6 to 6.5 | 0.121 to 0.138 | 0.137 |
+
+The ranges cover three noise seeds. In the three images, the design finds the 81 isolated stars within the magnitude limit, with no false detections. In another 40 random attitudes, half of them with a false star, it identifies every field and no star is wrong.
+
+`mainSTRHDL` closes the loop with QUEST. This is the attitude error in the same scene, without frame jitter:
+
+| Source | Stars | Across the boresight [arcsec] | Roll [arcsec] |
+|:---|---:|---:|---:|
+| VHDL, stars that it identifies (one image) | 13 | 0.33 | 0.81 |
+| VHDL, all its stars (one image) | 84 | 0.19 | 3.77 |
+| MATLAB model (RMS of 200 runs) | 84 | 0.46 | 2.47 |
+
+`exportSTRTestVectors`, `exportSTRIdentificationScenes` and `exportGuideCatalog` write the data that the VHDL uses. The guide catalog is for the epoch 2026.0.
+
+The brightness of the stars, their shape and the detector noise are representative values, not those of a real sensor. They are listed in `hdl/tb/tbStarField.vhd`, and the accuracy depends on them.
+
 ## Configuration
 
 Change sensors, orbit, spacecraft or faults without touching the models:
@@ -165,7 +216,9 @@ runAllTests
 
 The suite checks the algorithms against independent references: QUEST against Davenport's eigenvalue solution, IGRF-14 against the toolbox, precession against IAU 2006, and process noise against Van Loan's method. It also covers sign conventions, sensor geometry, fault isolation, actuators and the two filters.
 
-The GitHub Actions workflow runs the tests on MATLAB R2024b and R2025a, and the quick profile of `mainRunAll` on R2025a. `benchmarkPerformanceKernels` measures the speed of the numerical kernels on your machine.
+The VHDL has its own tests, described in [its section](#star-tracker-in-vhdl).
+
+The GitHub Actions workflows run the VHDL tests with GHDL, the MATLAB tests on MATLAB R2024b and R2025a, and the quick profile of `mainRunAll` on R2025a. `benchmarkPerformanceKernels` measures the speed of the numerical kernels on your machine.
 
 ## Limitations
 
@@ -174,6 +227,7 @@ The GitHub Actions workflow runs the tests on MATLAB R2024b and R2025a, and the 
 - Drag and solar pressure use constant reference areas, not a faceted spacecraft.
 - Space weather uses representative moderate values, not historical indices.
 - UTC stands in for UT1, and the density lookup neglects nutation, which is less than 20 arcseconds.
+- The VHDL star tracker is verified by simulation only. Clock frequency, resources and power are not measured, and saturated or very close stars have worse centroids.
 - One run is a diagnostic. Use the Monte Carlo campaigns for statistical claims.
 
 ## Repository structure
@@ -195,6 +249,10 @@ GIDEON/
 │   ├── power/         Power model and load shedding
 │   ├── sensors/       Common interface and sensor models
 │   └── validation/    NEES, NIS, Monte Carlo and preflight checks
+├── hdl/
+│   ├── data/          Guide stars and pairs for the identification
+│   ├── rtl/           Star tracker design in VHDL
+│   └── tb/            VHDL tests and their star fields
 ├── references/        Papers and standards behind the algorithms
 ├── scenarios/         Nominal, safe, degradation and failure configurations
 ├── tests/             Unit, physics and integration tests
@@ -203,7 +261,7 @@ GIDEON/
 
 ## License
 
-Copyright 2026 BFG508. GIDEON uses the [Apache License 2.0](LICENSE). You may use, change and share it, also in commercial projects, if you keep the license and the [notices](NOTICE).
+Copyright 2026-2027 BFG508. GIDEON uses the [Apache License 2.0](LICENSE). You may use, change and share it, also in commercial projects, if you keep the license and the [notices](NOTICE).
 
 The license does not cover third-party material:
 
