@@ -1,0 +1,39 @@
+name: MATLAB tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  unit-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        release: [R2024b, R2025a]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up MATLAB ${{ matrix.release }}
+        uses: matlab-actions/setup-matlab@v3
+        with:
+          release: ${{ matrix.release }}
+          products: Aerospace_Toolbox
+      - name: Run GIDEON regression tests
+        uses: matlab-actions/run-command@v3
+        with:
+          command: cfg=setupGideon(1234); preflightGideon(cfg.root,true); results=runtests('tests','IncludeSubfolders',true); assertSuccess(results)
+
+  quick-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up MATLAB R2025a
+        uses: matlab-actions/setup-matlab@v3
+        with:
+          release: R2025a
+          products: Aerospace_Toolbox
+      - name: Run quick end-to-end integration
+        uses: matlab-actions/run-command@v3
+        with:
+          command: summary=mainRunAll("quick"); assert(~any(summary.Status=="FAIL"));

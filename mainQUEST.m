@@ -8,49 +8,48 @@
 %   multiple star tracker (STR) measurements.
 %
 % PURPOSE:
-%   Demonstrates optimal attitude determination using real Hipparcos stellar
-%   catalog and realistic noise models (centroiding, motion blur, mounting
-%   misalignment). Validates performance against STR specifications and
-%   Cramér-Rao Lower Bound (CRLB).
+%   Demonstrates attitude determination using the Hipparcos stellar catalog,
+%   epoch-propagated star directions, and magnitude/motion-dependent per-star
+%   measurement uncertainty. Performance is compared with a Fisher-information
+%   Cramer-Rao Lower Bound (CRLB) that preserves the actual star geometry.
 %
 % ALGORITHM:
-%   QUEST solves Wahba's problem (optimal attitude from vector observations)
-%   using eigenvalue decomposition. It minimizes Wahba loss function:
-%       L(A) = 1/2 * Σ wᵢ·||bᵢ - A·rᵢ||²
+%   QUEST solves Wahba's problem by minimizing the weighted vector residual:
+%       L(A) = 1/2 * sum_i w_i * ||b_i - A*r_i||^2
 %   where:
-%       A : Attitude matrix        (DCM ECI to body)
-%       bᵢ: Observed unit vectors  (body frame)
-%       rᵢ: Reference unit vectors (ECI frame)
-%       wᵢ: Measurement weights
+%       A   : Direction Cosine Matrix, ECI to Body
+%       b_i : Measured unit vector in the body frame
+%       r_i : Reference unit vector in the ECI frame
+%       w_i : Inverse-variance observation weight
 %
 % WORKFLOW:
-%   1. Define STR hardware parameters (FOV, resolution, accuracy)
-%   2. Load Hipparcos stellar catalog (magnitude ≤ magnitude_limit)
-%   3. Set true spacecraft attitude (ground truth)
-%   4. Simulate noisy STR measurements
-%   5. Execute QUEST algorithm
-%   6. Validate results: errors, CRLB, performance metrics
-%   7. Generate diagnostic plots (residuals, quaternion, DCM)
+%   1. Initialize deterministic project configuration and STR parameters
+%   2. Load the Hipparcos catalog and propagate proper motion to the epoch
+%   3. Generate a reproducible true spacecraft attitude and angular rate
+%   4. Simulate noisy STR vector observations with per-star covariance
+%   5. Solve Wahba's problem with QUEST
+%   6. Evaluate quaternion, Euler-angle, DCM, and Fisher-bound performance
+%   7. Generate diagnostic QUEST figures
 %
 % KEY FEATURES:
-%   - Multi-STR configuration (1 or 2 trackers)
-%   - Realistic noise: centroiding, motion blur, misalignment
-%   - Real stellar data: Hipparcos catalog (~ 9000 stars)
-%   - Comprehensive validation: attitude error, Euler angles, DCM
-%   - Performance analysis: CRLB efficiency, dominant noise sources
-%   - Publication-quality figures (saved as FIG, PNG, SVG)
+%   - Multi-STR configuration
+%   - Real Hipparcos star catalog with proper-motion epoch propagation
+%   - Magnitude- and motion-dependent star-vector uncertainty
+%   - Geometry-dependent Fisher-information attitude lower bound
+%   - Wrapped Euler-angle reporting and scalar-first quaternion convention
+%   - Reproducible random realization through setupGideon.m
 %
 % OUTPUTS:
-%   - qEst:                Optimal attitude quaternion [qw; qx; qy; qz]
-%   - DCMEst:              Direction Cosine Matrix (3×3)
-%   - Attitude errors:     Total, Euler angles, DCM Frobenius norm
-%   - Performance metrics: CRLB, efficiency, residual statistics
-%   - Diagnostic figures:  5 plots in Figures/ directory
+%   - qEst:            Estimated attitude quaternion [qw; qx; qy; qz]
+%   - DCMEst:          Estimated ECI-to-Body Direction Cosine Matrix
+%   - Attitude errors: Rotation-vector, Euler-angle, and DCM diagnostics
+%   - CRLB metrics:    Per-axis and equivalent 1-sigma Fisher bounds
+%   - Figures:         QUEST diagnostic plots in figures/QUEST/
 %
 % CONFIGURATION:
-%   - Sensor parameters:      Edit initializeSTR.m
-%   - Orbital elements:       Edit initializeOrbit.m
-%   - Spacecraft & Attitude:  Edit initializeSpacecraft.m
+%   - Sensor parameters:      Edit functions/inputs/initializeSTR.m
+%   - Catalog magnitude limit: Edit initializeSTR.m
+%   - Random seed:             Edit setupGideon(...) call below
 %==========================================================================
 
 clear;
@@ -58,207 +57,102 @@ close all;
 clc;
 
 %% ========================================================================
-%  1. STAR TRACKER PARAMETERS (typical values from commercial datasheets)
+%  1. PROJECT AND STAR TRACKER CONFIGURATION
 % =========================================================================
+
+cfg = setupGideon(42);
 
 nSTR = 2;
 STR  = initializeSTR(nSTR);
 
+epoch = datetime(2026,1,1,0,0,0,'TimeZone','UTC');
+
 %% ========================================================================
-%  2. LOAD AND FILTER HIPPARCOS STELLAR CATALOG
+%  2. LOAD AND PROPAGATE HIPPARCOS STELLAR CATALOG
 % =========================================================================
 
-% Load real Hipparcos catalog (cached in Data/ folder for speed)
+% Load the cached catalog and propagate J2000 star directions to the
+% simulation epoch using Hipparcos proper motion.
 catalog = loadHipparcosStellarCatalog(STR(1).magnitudeLimit);
+catalog = propagateHipparcosCatalog(catalog, epoch);
 
 %% ========================================================================
-%  3. DEFINE TRUE ATTITUDE (GROUND TRUTH)
+%  3. DEFINE TRUE ATTITUDE AND ANGULAR RATE
 % =========================================================================
 
-% True attitude quaternion (scalar-first convention: [qs; qv])
-angleTrue = rand * 2*pi;                   % Rotation angle [rad]
- axisTrue = randn(3,1);
- axisTrue = axisTrue / norm(axisTrue);     % Unit rotation axis
- 
-    qTrue = [cos(angleTrue/2); ...         % Scalar part
-             sin(angleTrue/2) * axisTrue]; % Vector part
+% Generate a reproducible random true attitude in scalar-first convention.
+angleTrue = rand * 2*pi;
+axisTrue  = randn(3,1);
+axisTrue  = axisTrue / norm(axisTrue);
+qTrue     = [cos(angleTrue/2); sin(angleTrue/2) * axisTrue];
 
-% Convert quaternion to DCM (ECI-to-Body transformation)
+% Convert the true quaternion to the passive ECI-to-Body DCM.
 DCMTrue = quat2dcm(qTrue);
 
-% Satellite angular velocity in body frame [rad/s]
+% Representative low spacecraft angular velocity in the body frame [rad/s].
 omegaBody = randn(3,1) * 1e-5;
 
 %% ========================================================================
-%  4. GENERATE SYNTHETIC STAR TRACKER MEASUREMENTS
+%  4. GENERATE STAR TRACKER MEASUREMENTS
 % =========================================================================
 
-% Simulate observations from all configured star trackers
+% Each detected star carries its own magnitude/motion-dependent angular
+% uncertainty, which is used by QUEST and the Fisher-information bound.
 meas = generateSTRMeasurements(STR, nSTR, catalog, DCMTrue, omegaBody);
 
 %% ========================================================================
-%  5. QUEST ALGORITHM - ATTITUDE ESTIMATION
+%  5. EXECUTE QUEST ATTITUDE DETERMINATION
 % =========================================================================
 
-% Solve Wahba's problem using QUEST eigenvalue method
 [qEst, DCMEst, questInfo] = solveQUESTAttitude(meas, nSTR);
 
 %% ========================================================================
-%  6. VALIDATION AND ERROR ANALYSIS
+%  6. ATTITUDE ERROR AND CRLB ANALYSIS
 % =========================================================================
 
-fprintf('\n=== Attitude Error Analysis ===\n');
+% Compute the right-multiplicative attitude-error rotation vector.
+errVec         = attitudeErrorVector(qEst, qTrue);
+angleErrArcsec = rad2deg(norm(errVec)) * 3600;
+angleErrDeg    = angleErrArcsec / 3600;
 
-% Quaternion Error
-qErr     = quatmultiply(qEst, quatinv(qTrue));
-angleErr = rad2deg(2 * acos(min(abs(qErr(1)), 1))) * 3600; % Scalar-first: q(1)
+fprintf('\n=== QUEST Attitude Error Analysis ===\n');
+fprintf(' qTrue: [%.6f %.6f %.6f %.6f]\n', qTrue);
+fprintf(' qEst:  [%.6f %.6f %.6f %.6f]\n', qEst);
+fprintf(' Total angular error: %.6f deg = %.3f arcsec\n', ...
+        angleErrDeg, angleErrArcsec);
 
-fprintf('\nQuaternion Comparison:\n');
-fprintf('  qTrue: [%.6f, %.6f, %.6f, %.6f]\n', qTrue);
-fprintf('  qEst:  [%.6f, %.6f, %.6f, %.6f]\n', qEst);
-fprintf('  qErr:  [%.6f, %.6f, %.6f, %.6f]\n', qErr);
+% Euler angles are returned as [yaw; pitch; roll]. Wrap the differences to
+% [-180, 180] deg before reporting them in arcseconds.
+eulerTrue = rad2deg(dcm2eulerZYX(DCMTrue));
+eulerEst  = rad2deg(dcm2eulerZYX(DCMEst));
+eulerErr  = mod(eulerEst - eulerTrue + 180, 360) - 180;
+fprintf(' Wrapped Euler errors [yaw pitch roll]: [%.3f %.3f %.3f] arcsec\n', ...
+        eulerErr * 3600);
 
-fprintf('\nTotal Angular Error:\n');
-fprintf('  Magnitude:   %.4f deg = %.2f arcsec  ', angleErr, angleErr);
-if angleErr < 5
-    fprintf('✓ Excellent\n');
-elseif angleErr < 20
-    fprintf('✓ Good\n');
-elseif angleErr < 100
-    fprintf('○ Acceptable\n');
-else
-    fprintf('⚠ High error\n');
-end
+% Evaluate the geometry-dependent Fisher-information lower bound using all
+% observations that contribute to the QUEST solution.
+crlb = computeAttitudeCRLB(meas, nSTR);
+fprintf('\n--- Fisher-information CRLB ---\n');
+fprintf(' Observations used: %d\n', crlb.nObs);
+fprintf(' 1-sigma axes: [%.3f %.3f %.3f] arcsec\n', crlb.sigmaAxisArcsec);
+fprintf(' Equivalent 1-sigma: %.3f arcsec\n', crlb.sigmaEquivalentArcsec);
+fprintf(' Error / equivalent bound: %.2f\n', ...
+        angleErrArcsec / max(crlb.sigmaEquivalentArcsec, eps));
 
-% Euler Angles Error (ZYX: Yaw-Pitch-Roll)
-eulerTrue = rad2deg(dcm2euler_ZYX(DCMTrue));
-eulerEst  = rad2deg(dcm2euler_ZYX(DCMEst));
-eulerErr  = eulerEst - eulerTrue;
+fprintf('\n--- STR specification comparison ---\n');
+fprintf(' Cross-boresight nominal 1-sigma: %.1f arcsec\n', ...
+        STR(1).attitudeAccuracyCrossbore);
+fprintf(' Roll nominal 1-sigma: %.1f arcsec\n', ...
+        STR(1).attitudeAccuracyRoll);
+fprintf(' QUEST measured total error: %.3f arcsec\n', angleErrArcsec);
 
-fprintf('\nEuler Angles (ZYX: Yaw-Pitch-Roll):\n');
-fprintf('  Component    True        Estimated   Error       Error\n');
-fprintf('               [deg]         [deg]     [deg]      [arcsec]\n');
-fprintf('  ─────────────────────────────────────────────────────────\n');
-fprintf('  Yaw   (Z)    %7.3f     %7.3f    %+7.4f   %+8.2f\n', ...
-        eulerTrue(1), eulerEst(1), eulerErr(1), eulerErr(1)*3600);
-fprintf('  Pitch (Y)    %7.3f     %7.3f    %+7.4f   %+8.2f\n', ...
-        eulerTrue(2), eulerEst(2), eulerErr(2), eulerErr(2)*3600);
-fprintf('  Roll  (X)    %7.3f     %7.3f    %+7.4f   %+8.2f\n', ...
-        eulerTrue(3), eulerEst(3), eulerErr(3), eulerErr(3)*3600);
-
-[maxEulerErr, maxAxis] = max(abs(eulerErr));
-axisNames = {'Yaw', 'Pitch', 'Roll'};
-fprintf('\n  Max Error:   %s Axis (%.2f arcsec)\n', ...
-        axisNames{maxAxis}, maxEulerErr * 3600);
-
-% Comparison with STR Specifications
-fprintf('\n--- Performance vs. STR Specifications ---\n');
-
-    % Cross-boresight accuracy (affects Yaw/Pitch)
-    crossboreSpec_3sigma = 3 * STR(1).attitudeAccuracyCrossbore;
-    crossboreERR         = sqrt(eulerErr(1)^2 + eulerErr(2)^2) * 3600;
-    
-    fprintf('  Cross-boresight:\n');
-    fprintf('    Spec (1σ):       %6.1f arcsec\n', STR(1).attitudeAccuracyCrossbore);
-    fprintf('    Spec (3σ):       %6.1f arcsec\n', crossboreSpec_3sigma);
-    fprintf('    Measured error:  %6.2f arcsec  ', crossboreERR);
-    if crossboreERR < STR(1).attitudeAccuracyCrossbore
-        fprintf('✓ Better than 1σ\n');
-    elseif crossboreERR < crossboreSpec_3sigma
-        fprintf('✓ Within 3σ\n');
-    else
-        fprintf('⚠ Exceeds 3σ spec\n');
-    end
-    
-    % Roll accuracy (affects Roll axis)
-    rollSpec_3sigma = 3 * STR(1).attitudeAccuracyRoll;
-    rollErr         = abs(eulerErr(3)) * 3600;
-    
-    fprintf('  Roll-axis:\n');
-    fprintf('    Spec (1σ):       %6.1f arcsec\n', STR(1).attitudeAccuracyRoll);
-    fprintf('    Spec (3σ):       %6.1f arcsec\n', rollSpec_3sigma);
-    fprintf('    Measured error:  %6.2f arcsec  ', rollErr);
-    if rollErr < STR(1).attitudeAccuracyRoll
-        fprintf('✓ Better than 1σ\n');
-    elseif rollErr < rollSpec_3sigma
-        fprintf('✓ Within 3σ\n');
-    else
-        fprintf('⚠ Exceeds 3σ spec\n');
-    end
-    
-    % Overall attitude error vs. cross-boresight spec
-    fprintf('  Overall attitude:\n');
-    fprintf('    Measured error:  %6.2f arcsec  ', angleErr);
-    if angleErr < STR(1).attitudeAccuracyCrossbore
-        fprintf('✓ Better than 1σ spec\n');
-    elseif angleErr < crossboreSpec_3sigma
-        fprintf('✓ Within 3σ spec\n');
-    else
-        fprintf('⚠ Exceeds 3σ spec\n');
-    end
-
-% Cramér-Rao Lower Bound (Theoretical Best Performance)
-fprintf('\n--- Theoretical Performance Limits (CRLB) ---\n');
-    % Single-axis pointing precision from centroiding
-    sigmaCentroid = rad2deg(  STR(1).centroidAccuracy * STR(1).pixelSize ... 
-                            / STR(1).focalLength) * 3600;
-    
-    fprintf('  Centroiding noise:   %.3f pixels (1σ)\n', STR(1).centroidAccuracy);
-    fprintf('  Single-star CRLB:    %.2f arcsec\n'     , sigmaCentroid);
-    
-    % Multi-star improvement: σ_combined ≈ σ_single / sqrt(N)
-    nEffective = questInfo.nObs;
-    sigmaCRLB  = sigmaCentroid / sqrt(nEffective);
-    
-    fprintf('  Multi-star CRLB:     %.2f arcsec (N = %d stars)\n', ...
-            sigmaCRLB, nEffective);
-    
-    % Compare actual error with theoretical limit
-    fprintf('  Measured error:      %.2f arcsec\n', angleErr);
-    fprintf('  Ratio (error/CRLB):  %.2fx  '      , angleErr / sigmaCRLB);
-    if angleErr < 2 * sigmaCRLB
-        fprintf('✓ Within 2σ of CRLB\n');
-    elseif angleErr < 3 * sigmaCRLB
-        fprintf('○ Within 3σ of CRLB\n');
-    else
-        fprintf('⚠ Exceeds 3σ (systematic error present)\n');
-    end
-    
-    % Identify dominant noise source
-    if angleErr < 2 * sigmaCRLB
-        dominantNoise = 'Centroid noise (measurement-limited)';
-    elseif questInfo.residualMean > 100
-        dominantNoise = 'Motion blur (dynamics-limited)';
-    elseif questInfo.residualStd / questInfo.residualMean > 0.8
-        dominantNoise = 'Outliers or inconsistent measurements';
-    else
-        dominantNoise = 'Mixed noise sources';
-    end
-    fprintf('  Dominant source:     %s\n', dominantNoise);
-
-% DCM Error Matrix
-fprintf('\n--- Direction Cosine Matrix Error ---\n');
-
-DCMErr = DCMEst * DCMTrue'; % Should be close to identity
-DCM_errAngles = rad2deg([asin(DCMErr(3,2) - DCMErr(2,3)) / 2;
-                         asin(DCMErr(1,3) - DCMErr(3,1)) / 2;
-                         asin(DCMErr(2,1) - DCMErr(1,2)) / 2]) * 3600;
-
-fprintf('  Small-angle errors:  [%.2f, %.2f, %.2f] arcsec\n', DCM_errAngles);
-fprintf('  Frobenius norm:      %.2e  ', norm(DCMErr - eye(3), 'fro'));
-if norm(DCMErr - eye(3), 'fro') < 1e-5
-    fprintf('✓ Excellent\n');
-elseif norm(DCMErr - eye(3), 'fro') < 1e-3
-    fprintf('✓ Good\n');
-else
-    fprintf('○ Acceptable\n');
-end
+DCMErr = DCMEst * DCMTrue';
+fprintf(' DCM Frobenius error: %.3e\n', norm(DCMErr - eye(3), 'fro'));
 
 %% ========================================================================
-%  7. RESULTS VISUALIZATION
+%  7. GENERATE DIAGNOSTIC FIGURES
 % =========================================================================
 
-% Generate comprehensive validation plots
 saveFlag = 1;
 plotQUESTResults(meas, nSTR, STR, DCMTrue, DCMEst, ...
                  qTrue, qEst, questInfo, saveFlag);

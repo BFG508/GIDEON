@@ -1,11 +1,12 @@
-# These are some examples of commonly ignored file patterns.
-# You should customize this list as applicable to your project.
-# Learn more about .gitignore:
-#     https://www.atlassian.com/git/tutorials/saving-changes/gitignore
-
-# Autosave of MATLAB
+# MATLAB autosave / temporary files
 *.asv
+*.m~
 
-# Figure files
-*.fig
-*.svg
+# Generated figures and simulation outputs
+figures/**/*
+!figures/**/.gitkeep
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+*.swp

@@ -3,15 +3,15 @@
 %==========================================================================
 %
 % DESCRIPTION:
-%   Simulation framework for generating high-fidelity synthetic 3-axis
+%   Simulation framework for generating engineering-grade synthetic 3-axis
 %   magnetometer data for spacecraft AOCS/GNC development. This script
 %   models environmental magnetic fields (IGRF) and realistic sensor error
-%   sources including deterministic errors (hard iron, soft iron, 
-%   non-orthogonality) and stochastic noise processes (white noise, bias 
+%   sources including deterministic errors (hard iron, soft iron,
+%   non-orthogonality) and stochastic noise processes (white noise, bias
 %   instability).
 %
 % PURPOSE:
-%   Demonstrates high-fidelity magnetometer error modeling for spacecraft
+%   Demonstrates engineering-grade magnetometer error modeling for spacecraft
 %   AOCS/GNC applications using realistic orbital dynamics, Earth magnetic
 %   field models, and sensor noise. Validates error models through residual
 %   analysis and provides ground truth for calibration algorithm testing.
@@ -19,18 +19,18 @@
 % ALGORITHM:
 %   The measurement model follows the standard equation:
 %     BMeas = M_det * BTrue + hardIronBias + bDyn + noise
-% 
+%
 %   where:
-%     M_det        : M_SoftIron * M_NonOrth * DCM_Mounting (Deterministic Transform)
+%     M_det        : mSoftIron * mNonorth * dcmMounting (Deterministic Transform)
 %     hardIronBias : Static hard iron bias                 (Constant per run)
 %     bDyn         : Dynamic bias drift                    (Gauss-Markov process)
 %     noise        : High-frequency white noise            (Gaussian)
-% 
+%
 % WORKFLOW:
 %   1. Define MAG hardware parameters (sensor specifications) and generate
 %      mounting misalignment and deterministic error matrices
 %   2. Propagate orbital trajectory (J2 + Drag + SRP perturbations)
-%   3. Compute Earth magnetic field using IGRF-13 model
+%   3. Compute Earth magnetic field using the portable IGRF model boundary
 %   4. Generate truth attitude trajectory and rotate field to body frame
 %   5. Simulate MAG measurements with realistic error corruption
 %   6. Validate error models: RMS errors, noise statistics, angular errors
@@ -40,17 +40,17 @@
 %   - Space-grade magnetometer specifications (Fluxgate/AMR)
 %   - Realistic error models: hard/soft iron, bias instability, white noise
 %   - Deterministic errors: scale factor, non-orthogonality, mounting
-%   - IGRF-13 geomagnetic field model with orbital propagation
+%   - Portable IGRF-13/14 geomagnetic field model with orbital propagation
 %   - Attitude dynamics integration for body-frame field
 %   - Calibration validation: 3D field clouds, projection plots
-%   - Publication-quality figures (saved as FIG, PNG, SVG)
+%   - Publication-quality figures (formats and raster DPI configurable)
 %
 % OUTPUTS:
 %   - meas:               Structure with corrupted measurements
 %   - Error statistics:   RMS field errors, noise verification, angular errors
 %   - Ground truth:       Orbital position, attitude, magnetic field vectors
 %   - Calibration data:   3D point clouds for ellipsoid fitting algorithms
-%   - Diagnostic figures: 4 plots in Figures/MAG/ directory
+%   - Diagnostic figures: 4 plots in figures/MAG/ directory
 %
 % CONFIGURATION:
 %   - Sensor parameters:      Edit initializeMAG.m
@@ -61,6 +61,7 @@
 clear;
 close all;
 clc;
+cfg = setupGideon(42);
 
 %% ========================================================================
 % 1. MAG HARDWARE PARAMETERS (typical values from Space-Grade Fluxgate/AMR datasheets)
@@ -74,8 +75,8 @@ MAG = initializeMAG();
 
 % Simulation time settings
 epoch   = datetime(2026,1,1,0,0,0,'TimeZone','UTC'); % Start date
-T_total = 4 * 60 * 60;                               % Total simulation time [s]
-t       = 0:MAG.dt:T_total;                          % Time vector [s]
+tTotal = resolveMainDuration(4*60*60,cfg.quick.duration.magS); % Full/quick duration [s]
+t       = 0:MAG.dt:tTotal;                          % Time vector [s]
 N       = numel(t);
 
 % Initialize orbit and S/C models
@@ -83,22 +84,18 @@ orbitalElems          = initializeOrbit(epoch);
 [scParams, attParams] = initializeSpacecraft();
 
 % Generate centralized ground truth
-truth = generateGroundTruth(t, epoch, orbitalElems, scParams, attParams);
+truth = generateGroundTruth(t, epoch, orbitalElems, scParams, attParams, cfg.truthRate);
 
 % Rotate magnetic field to body frame
-BTrue_body = zeros(3,N);
-for k = 1:N
-    DCM_ECI2B       = quat2dcm(truth.qTrue(:,k));
-    BTrue_body(:,k) = DCM_ECI2B * truth.B_ECI(:,k);
-end
+BTrueBody = rotateVectorsByQuaternion(truth.qTrue,truth.bECI,"R2B");
 
-fprintf('\n=== MAG Ground Truth Complete (Mean ||B||: %.0f nT) ===\n', mean(vecnorm(BTrue_body)));
+fprintf('\n=== MAG Ground Truth Complete (Mean ||B||: %.0f nT) ===\n', mean(vecnorm(BTrueBody)));
 
 %% ========================================================================
 % 3. GENERATE SYNTHETIC MAGNETOMETER MEASUREMENTS
 % =========================================================================
 
-meas = generateMAGMeasurements(t, BTrue_body, MAG);
+meas = generateMAGMeasurements(t, BTrueBody, MAG);
 
 %% ========================================================================
 % 4. VALIDATION AND ERROR ANALYSIS
@@ -107,24 +104,24 @@ meas = generateMAGMeasurements(t, BTrue_body, MAG);
 fprintf('\n=== MAG Validation and Error Analysis ===\n');
 
 % 1. Reference Truth in Sensor Frame (Ideal Alignment)
-%    Corresponds to Step 1 in generateMAGMeasurements: B_MAG = DCM_mount * B_Body
-BTrue_MAG = MAG.DCM_mounting * BTrue_body;
+%    Corresponds to Step 1 in generateMAGMeasurements: B_MAG = dcmMounting * B_Body
+BTrueMAG = MAG.dcmMounting * BTrueBody;
 
 % 2. RMS Error Analysis (Analog Signal vs. Ideal Truth)
 %    Comparison using the unquantized analog signal (BClean) to see intrinsic sensor errors
 %    (includes calibration errors, bias, and noise)
-BErr  = meas.BClean - BTrue_MAG;
-rms_B = sqrt(mean(BErr.^2, 2));
+BErr  = meas.BClean - BTrueMAG;
+rmsB = sqrt(mean(BErr.^2, 2));
 
 fprintf('\n--- RMS Error vs. Ideal MAG Truth (Analog) ---\n');
-fprintf('  RMS(B_x):  %.2f nT\n', rms_B(1));
-fprintf('  RMS(B_y):  %.2f nT\n', rms_B(2));
-fprintf('  RMS(B_z):  %.2f nT\n', rms_B(3));
+fprintf('  RMS(B_x):  %.2f nT\n', rmsB(1));
+fprintf('  RMS(B_y):  %.2f nT\n', rmsB(2));
+fprintf('  RMS(B_z):  %.2f nT\n', rmsB(3));
 
 % 3. Noise Verification
 %    Reconstruct noise by subtracting known deterministic and bias components from the analog signal
 %    w_hat = BClean - (BDet + biasTotal)
-noiseEst = meas.BClean - (meas.BDet + meas.biasTotal); 
+noiseEst = meas.BClean - (meas.BDet + meas.biasTotal);
 stdNoise = std(noiseEst, 0, 2);
 
 fprintf('\n--- Empirical White Noise Estimation ---\n');
@@ -133,13 +130,13 @@ fprintf('  Theoretical RMS: %.3f nT\n', MAG.sigmaWhite);
 
 % 4. Angular Alignment Error
 %    Compare the direction of the final digital measurement vs. the ideal sensor truth
-uTrue = BTrue_MAG ./ vecnorm(BTrue_MAG, 2, 1);
-uMeas = meas.B    ./ vecnorm(   meas.B, 2, 1); % Using final quantized output
+uTrue = BTrueBody ./ vecnorm(BTrueBody, 2, 1);
+uMeas = meas.BCal ./ vecnorm(meas.BCal, 2, 1); % Calibrated body-frame output
 
 cosAng = max(min(sum(uTrue .* uMeas, 1), 1), -1); % Clamp to [-1, 1] for numerical safety
 angErr = rad2deg(acos(cosAng));
 
-fprintf('\n--- Angular Alignment Error ---\n');
+fprintf('\n--- Calibrated Angular Alignment Error ---\n');
 fprintf('  Mean:   %.4f deg\n', mean(angErr));
 fprintf('  Std:    %.4f deg\n', std(angErr));
 fprintf('  Max:    %.4f deg\n', max(angErr));
@@ -150,6 +147,6 @@ fprintf('  Max:    %.4f deg\n', max(angErr));
 
 % Generate comprehensive validation plots
 saveFlag = 1;
-plotMAGResults(t, BTrue_body, meas, MAG, saveFlag);
+plotMAGResults(t, BTrueBody, meas, saveFlag);
 
 fprintf('\n=== All tasks completed successfully ===\n');
